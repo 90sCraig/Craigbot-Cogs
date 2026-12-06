@@ -1,0 +1,332 @@
+"""Maintain a live Twitch dashboard in each configured Discord server."""
+
+import asyncio
+import logging
+import re
+from contextlib import suppress
+from datetime import datetime
+from urllib.parse import quote
+
+import discord
+from discord.ext import tasks
+from redbot.core import Config, commands
+
+from .twitch_api import TwitchAPI, TwitchAPIError, TwitchCredentialsError, TwitchStream
+
+log = logging.getLogger("red.craigbot.twitchlive")
+POLL_MINUTES = 2
+MAX_STREAMERS = 25
+TWITCH_PURPLE = 0x9146FF
+UNKNOWN_MESSAGE = 10008
+
+
+class TwitchLiveError(Exception):
+    """A watchlist command or dashboard update could not be completed."""
+
+
+def _username(value: str) -> str | None:
+    name = value.strip().removeprefix("@").lower()
+    return name if re.fullmatch(r"[a-z0-9_]{1,25}", name) else None
+
+
+def _embed_text(value: str, limit: int) -> str:
+    value = " ".join(value.split())
+    value = discord.utils.escape_markdown(discord.utils.escape_mentions(value), ignore_links=False)
+    if len(value) <= limit:
+        return value
+    return value[: limit - 1].rstrip(" \\") + "…"
+
+
+def _live_embed(
+    streamers: dict[str, str],
+    live: dict[str, TwitchStream],
+    checked_at: datetime,
+) -> discord.Embed:
+    streams = [live[user_id] for user_id in streamers.values() if user_id in live]
+    streams.sort(key=lambda stream: (-stream.viewer_count, stream.login))
+    embed = discord.Embed(title="Live on Twitch", color=TWITCH_PURPLE)
+    if not streamers:
+        embed.description = "This server's Twitch watchlist is empty."
+        return embed
+
+    embed.timestamp = checked_at
+    embed.set_footer(text="Last checked")
+    if not streams:
+        embed.description = "None of the watched streamers are live right now."
+        return embed
+
+    embed.description = f"**{len(streams)} of {len(streamers)}** watched streamers live"
+    # Discord allows 6,000 characters total, including the field names.
+    field_budget = min(500, (5900 - len(embed)) // len(streams))
+    for stream in streams:
+        name = _embed_text(stream.display_name or stream.login, 40)
+        link = f"[Watch on Twitch](https://www.twitch.tv/{quote(stream.login, safe='')})"
+        timing = f"{stream.viewer_count:,} watching · Started {discord.utils.format_dt(stream.started_at, 'R')}"
+        category = _embed_text(stream.game_name, 50) or "No category"
+        title_budget = field_budget - len(name) - len(link) - len(timing) - len(category) - 5
+        title = _embed_text(stream.title, title_budget) or "Untitled stream"
+        embed.add_field(
+            name=name,
+            value=f"{title}\n{category} · {timing}\n{link}",
+            inline=False,
+        )
+    return embed
+
+
+def _dashboard_channel(guild: discord.Guild, dashboard: dict) -> discord.TextChannel | None:
+    channel_id = dashboard.get("channel_id")
+    channel = guild.get_channel(channel_id) if channel_id is not None else None
+    return channel if isinstance(channel, discord.TextChannel) else None
+
+
+def _check_dashboard_permissions(channel: discord.TextChannel) -> None:
+    if channel.guild.me is None:
+        raise TwitchLiveError("I couldn't check my permissions in the dashboard channel.")
+    permissions = channel.permissions_for(channel.guild.me)
+    if not (permissions.view_channel and permissions.send_messages and permissions.embed_links):
+        raise TwitchLiveError("I need View Channel, Send Messages, and Embed Links in that channel.")
+
+
+class TwitchLive(commands.Cog):
+    """Keep a Discord channel updated with live Twitch streams."""
+
+    def __init__(self, bot):
+        self.bot = bot
+        self.config = Config.get_conf(self, identifier=2026120501, force_registration=True)
+        self.config.register_guild(streamers={}, dashboard={})
+        self._api = TwitchAPI(bot)
+        self._lock = asyncio.Lock()
+
+    async def cog_load(self):
+        self._scheduler.start()
+
+    async def cog_unload(self):
+        # Let a dashboard write finish before stopping the loop and closing Twitch access.
+        async with self._lock:
+            task = self._scheduler.get_task()
+            self._scheduler.cancel()
+            await self._api.close()
+        if task is not None:
+            with suppress(asyncio.CancelledError):
+                await task
+
+    async def red_delete_data_for_user(self, *, requester, user_id: int):
+        """No Discord user data is stored."""
+
+    @tasks.loop(minutes=POLL_MINUTES)
+    async def _scheduler(self):
+        try:
+            async with self._lock:
+                await self._poll()
+        except TwitchCredentialsError as exc:
+            log.debug("Twitch credentials unavailable: %s", exc)
+        except TwitchAPIError as exc:
+            log.warning("Twitch live check failed: %s", exc)
+        except Exception:
+            log.exception("TwitchLive polling failed")
+
+    @_scheduler.before_loop
+    async def _before_scheduler(self):
+        await self.bot.wait_until_red_ready()
+
+    async def _poll(self):
+        dashboards = []
+        user_ids = set()
+        for guild_id, settings in (await self.config.all_guilds()).items():
+            if not settings["dashboard"]:
+                continue
+            guild = self.bot.get_guild(guild_id)
+            if guild is None or guild.unavailable or await self.bot.cog_disabled_in_guild(self, guild):
+                continue
+            channel = _dashboard_channel(guild, settings["dashboard"])
+            if channel is not None:
+                dashboards.append((channel, settings))
+                user_ids.update(settings["streamers"].values())
+
+        live = await self._api.get_streams(sorted(user_ids)) if user_ids else {}
+        checked_at = discord.utils.utcnow()
+        for channel, settings in dashboards:
+            try:
+                embed = _live_embed(settings["streamers"], live, checked_at)
+                await self._write_dashboard(channel, settings["dashboard"]["message_id"], embed)
+            except (TwitchLiveError, discord.HTTPException) as exc:
+                log.warning("Couldn't update Twitch dashboard in channel %s: %s", channel.id, exc)
+
+    async def _write_dashboard(
+        self, channel: discord.TextChannel, message_id: int | None, embed: discord.Embed
+    ) -> int:
+        _check_dashboard_permissions(channel)
+        allowed_mentions = discord.AllowedMentions.none()
+        if message_id is not None:
+            message = channel.get_partial_message(message_id)
+            try:
+                await message.edit(embed=embed, allowed_mentions=allowed_mentions)
+                return message_id
+            except discord.NotFound as exc:
+                if exc.code != UNKNOWN_MESSAGE:
+                    raise
+
+        message = await channel.send(embed=embed, allowed_mentions=allowed_mentions, silent=True)
+        try:
+            await self.config.guild(channel.guild).dashboard.set(
+                {"channel_id": channel.id, "message_id": message.id}
+            )
+        except Exception:
+            with suppress(discord.HTTPException):
+                await message.delete()
+            raise
+        return message.id
+
+    async def _current_embed(self, streamers: dict[str, str]) -> discord.Embed:
+        live = await self._api.get_streams(list(streamers.values())) if streamers else {}
+        return _live_embed(streamers, live, discord.utils.utcnow())
+
+    async def _refresh(self, guild: discord.Guild, settings: dict) -> None:
+        channel = _dashboard_channel(guild, settings["dashboard"])
+        if channel is None:
+            raise TwitchLiveError("Choose a dashboard channel with `twitchlive channel #channel`.")
+        _check_dashboard_permissions(channel)
+        embed = await self._current_embed(settings["streamers"])
+        await self._write_dashboard(channel, settings["dashboard"]["message_id"], embed)
+
+    async def _refresh_after_change(self, guild: discord.Guild, settings: dict) -> str:
+        if not settings["dashboard"]:
+            return ""
+        try:
+            await self._refresh(guild, settings)
+        except (TwitchLiveError, TwitchAPIError) as exc:
+            return f" Dashboard update failed. {exc}"
+        except discord.HTTPException:
+            return " Discord couldn't update the dashboard. Try `twitchlive refresh` again later."
+        return ""
+
+    @commands.group(invoke_without_command=True)
+    @commands.guild_only()
+    @commands.cooldown(1, 15, commands.BucketType.guild)
+    async def twitchlive(self, ctx: commands.Context):
+        """See which of this server's watched Twitch streamers are live."""
+        if not ctx.channel.permissions_for(ctx.me).embed_links:
+            await ctx.send("I need Embed Links to show live streams in this channel.")
+            return
+        try:
+            async with self._lock:
+                embed = await self._current_embed(await self.config.guild(ctx.guild).streamers())
+        except TwitchAPIError as exc:
+            await ctx.send(str(exc))
+            return
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+    @twitchlive.command(name="list")
+    async def watchlist(self, ctx: commands.Context):
+        """List the Twitch usernames watched in this server."""
+        streamers = await self.config.guild(ctx.guild).streamers()
+        if not streamers:
+            await ctx.send("This server's Twitch watchlist is empty.")
+            return
+        names = ", ".join(f"`{name}`" for name in sorted(streamers))
+        await ctx.send(f"**Twitch watchlist ({len(streamers)}/{MAX_STREAMERS})**\n{names}")
+
+    @twitchlive.command(name="add")
+    @commands.admin_or_permissions(manage_guild=True)
+    async def add_streamer(self, ctx: commands.Context, username: str):
+        """Add a Twitch username to the watchlist."""
+        login = _username(username)
+        if login is None:
+            await ctx.send("Enter a Twitch username, such as `twitchdev`.")
+            return
+
+        try:
+            async with self._lock:
+                config = self.config.guild(ctx.guild)
+                settings = await config.all()
+                streamers = settings["streamers"]
+                if login in streamers:
+                    raise TwitchLiveError(f"`{login}` is already on the watchlist.")
+                if len(streamers) >= MAX_STREAMERS:
+                    raise TwitchLiveError(f"This server can watch up to {MAX_STREAMERS} Twitch accounts.")
+                users = await self._api.get_users([login])
+                user = users.get(login)
+                if user is None:
+                    raise TwitchLiveError(f"I couldn't find the Twitch account `{login}`.")
+                if user.user_id in streamers.values():
+                    raise TwitchLiveError(f"The Twitch account `{login}` is already on the watchlist.")
+                streamers[login] = user.user_id
+                await config.streamers.set(streamers)
+                note = await self._refresh_after_change(ctx.guild, settings)
+        except (TwitchLiveError, TwitchAPIError) as exc:
+            await ctx.send(str(exc))
+            return
+        await ctx.send(f"Added `{login}` to the Twitch watchlist.{note}")
+
+    @twitchlive.command(name="remove")
+    @commands.admin_or_permissions(manage_guild=True)
+    async def remove_streamer(self, ctx: commands.Context, username: str):
+        """Remove a Twitch username shown in the watchlist."""
+        login = _username(username)
+        if login is None:
+            await ctx.send("Enter a Twitch username from the watchlist.")
+            return
+
+        async with self._lock:
+            config = self.config.guild(ctx.guild)
+            settings = await config.all()
+            streamers = settings["streamers"]
+            if login not in streamers:
+                reply = f"No watchlist entry for `{login}`. See `{ctx.clean_prefix}twitchlive list`."
+            else:
+                del streamers[login]
+                await config.streamers.set(streamers)
+                note = await self._refresh_after_change(ctx.guild, settings)
+                reply = f"Removed `{login}` from the Twitch watchlist.{note}"
+        await ctx.send(reply)
+
+    @twitchlive.command(name="channel")
+    @commands.admin_or_permissions(manage_guild=True)
+    async def set_channel(self, ctx: commands.Context, channel: discord.TextChannel):
+        """Post the dashboard in the selected Discord text channel."""
+        old_link = None
+        try:
+            _check_dashboard_permissions(channel)
+            async with self._lock:
+                settings = await self.config.guild(ctx.guild).all()
+                previous = settings["dashboard"]
+                old_channel = _dashboard_channel(ctx.guild, previous)
+                old_message_id = previous.get("message_id")
+                message_id = old_message_id if channel == old_channel else None
+                embed = await self._current_embed(settings["streamers"])
+                message_id = await self._write_dashboard(channel, message_id, embed)
+                if old_channel is not None and old_channel != channel and old_message_id is not None:
+                    old_message = old_channel.get_partial_message(old_message_id)
+                    try:
+                        await old_message.delete()
+                    except discord.NotFound:
+                        pass
+                    except discord.HTTPException:
+                        old_link = old_message.jump_url
+        except (TwitchLiveError, TwitchAPIError) as exc:
+            await ctx.send(str(exc))
+            return
+        except discord.HTTPException:
+            await ctx.send("Discord couldn't post or update the dashboard in that channel.")
+            return
+        dashboard_link = channel.get_partial_message(message_id).jump_url
+        reply = f"Twitch dashboard set to {channel.mention}. [Open dashboard]({dashboard_link})"
+        if old_link:
+            reply += f" I couldn't remove the [old dashboard]({old_link})."
+        await ctx.send(reply, allowed_mentions=discord.AllowedMentions.none())
+
+    @twitchlive.command(name="refresh")
+    @commands.admin_or_permissions(manage_guild=True)
+    async def refresh(self, ctx: commands.Context):
+        """Check Twitch now and update the live dashboard."""
+        try:
+            async with self._lock:
+                settings = await self.config.guild(ctx.guild).all()
+                await self._refresh(ctx.guild, settings)
+        except (TwitchLiveError, TwitchAPIError) as exc:
+            await ctx.send(str(exc))
+            return
+        except discord.HTTPException:
+            await ctx.send("Discord couldn't update the Twitch dashboard.")
+            return
+        await ctx.send("Twitch dashboard updated.")
