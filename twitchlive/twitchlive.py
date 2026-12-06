@@ -32,9 +32,11 @@ def _username(value: str) -> str | None:
 def _embed_text(value: str, limit: int) -> str:
     value = " ".join(value.split())
     value = discord.utils.escape_markdown(discord.utils.escape_mentions(value), ignore_links=False)
-    if len(value) <= limit:
+    encoded = value.encode("utf-16-le")
+    if len(encoded) <= 2 * limit:
         return value
-    return value[: limit - 1].rstrip(" \\") + "…"
+    shortened = encoded[: 2 * (limit - 1)].decode("utf-16-le", errors="ignore")
+    return shortened.rstrip(" \\") + "…"
 
 
 def _live_embed(
@@ -59,19 +61,23 @@ def _live_embed(
         embed.description = "None of the watched streamers are live right now."
         return embed
 
-    embed.description = f"**{len(streams)} of {len(streamers)}** watched streamers live"
-    # Discord allows 6,000 characters total, including the field names.
+    embed.description = f"**{len(streams)} of {len(streamers)} live**"
+    # Budget for Discord's total embed limit, including multi-unit emoji.
     field_budget = min(500, (5900 - len(embed)) // len(streams))
     for login, stream in streams:
-        name = _embed_text(login, 40)
-        link = f"[Watch on Twitch](https://www.twitch.tv/{quote(login, safe='')})"
-        timing = f"{stream.viewer_count:,} watching · Started {discord.utils.format_dt(stream.started_at, 'R')}"
+        name = discord.utils.escape_markdown(login)
+        link = f"**[{name}](https://www.twitch.tv/{quote(login, safe='')})**"
+        viewers = "viewer" if stream.viewer_count == 1 else "viewers"
+        started = discord.utils.format_dt(stream.started_at, "R")
+        timing = f"{stream.viewer_count:,} {viewers} · Started {started}"
         category = _embed_text(stream.game_name, 50) or "No category"
-        title_budget = field_budget - len(name) - len(link) - len(timing) - len(category) - 5
+        category_length = len(category.encode("utf-16-le")) // 2
+        title_budget = field_budget - len(link) - len(timing) - category_length - 6
         title = _embed_text(stream.title, title_budget) or "Untitled stream"
+        # Discord renders links in field values. The placeholder keeps the heading blank.
         embed.add_field(
-            name=name,
-            value=f"{title}\n{category} · {timing}\n{link}",
+            name="\u200b",
+            value=f"{link}\n{title}\n{category} · {timing}",
             inline=False,
         )
     return embed

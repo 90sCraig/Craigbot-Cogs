@@ -1,6 +1,6 @@
 # TwitchLive
 
-TwitchLive keeps a single message updated in a Discord text channel with the Twitch streamers your server follows who are currently live. Each entry includes a link to the stream, its title and category, the viewer count, and when it started.
+TwitchLive keeps a single message updated in a Discord text channel with the Twitch streamers your server follows who are currently live. Click a streamer's name to open their Twitch channel. The title, category, viewer count, and start time appear underneath.
 
 The cog uses DecAPI's public Twitch endpoints. Installation only requires choosing a channel and adding streamers. [DecAPI Twitch endpoints](https://docs.decapi.me/twitch)
 
