@@ -1,18 +1,8 @@
 # TwitchLive
 
-TwitchLive keeps a single message updated in a Discord text channel with the Twitch streamers your server follows who are currently live. Each entry includes a link to the stream, its title and category, the current viewer count, and when it started.
+TwitchLive keeps a single message updated in a Discord text channel with the Twitch streamers your server follows who are currently live. Each entry includes a link to the stream, its title and category, the viewer count, and when it started.
 
-## Set up Twitch access
-
-The bot owner sets up Twitch access once for the whole bot. If Red's Streams cog already has working Twitch credentials, TwitchLive uses those same settings.
-
-1. Register a confidential Twitch app. If Twitch asks for an OAuth redirect URL, use `http://localhost:3000`. Twitch requires two-factor authentication on your developer account. [Twitch app registration guide](https://dev.twitch.tv/docs/authentication/register-app/)
-2. Open the app's settings, copy its Client ID, and generate a client secret.
-3. DM the bot this command, replacing `[p]` with its prefix and both placeholders with your app's credentials.
-
-   ```text
-   [p]set api twitch client_id YOUR_CLIENT_ID client_secret YOUR_CLIENT_SECRET
-   ```
+The cog uses DecAPI's public Twitch endpoints. Installation only requires choosing a channel and adding streamers. [DecAPI Twitch endpoints](https://docs.decapi.me/twitch)
 
 ## Install and choose a channel
 
@@ -25,6 +15,8 @@ The bot owner sets up Twitch access once for the whole bot. If Red's Streams cog
 
 Use your bot's prefix and replace `twitchdev` with the Twitch username you want to follow. The bot needs **View Channel**, **Send Messages**, and **Embed Links** in the selected text channel. Each Discord server can watch up to 25 Twitch accounts. The watchlist and dashboard settings are kept across restarts.
 
+For an existing installation, run `[p]cog update True twitchlive` to update and reload the cog. Your saved watchlist and dashboard carry over.
+
 ## Commands
 
 | Command | Purpose |
@@ -32,10 +24,10 @@ Use your bot's prefix and replace `twitchdev` with the Twitch username you want 
 | `[p]twitchlive` | See who's currently live in this server's watchlist |
 | `[p]twitchlive list` | See all Twitch accounts on the watchlist |
 | `[p]twitchlive channel #channel` | Choose the text channel for the live list |
-| `[p]twitchlive add USERNAME` | Add a Twitch username to the watchlist |
+| `[p]twitchlive add USERNAME` | Add a Twitch account or update its saved username after a rename |
 | `[p]twitchlive remove USERNAME` | Remove a Twitch username from the watchlist |
 | `[p]twitchlive refresh` | Check Twitch and update the live list now |
 
-Changing the channel or watchlist and refreshing the dashboard require **Manage Server** or Red admin access. The cog tracks accounts by Twitch ID, so they stay on the watchlist if they change usernames. Use the saved username shown in `twitchlive list` to remove an account.
+Changing the channel or watchlist and refreshing the dashboard require **Manage Server** or Red admin access. The cog tracks accounts by Twitch ID. After an account changes usernames, run `twitchlive add NEW_USERNAME` to update its dashboard link. Use the saved username shown in `twitchlive list` to remove an account.
 
-The bot checks Twitch every two minutes and edits the same message without pinging the channel. The dashboard shows when Twitch was last checked successfully. If nobody is live, it says so. If a Twitch check fails, the dashboard retains its last successful results until a check succeeds.
+The bot checks DecAPI every two minutes and edits the same message without pinging the channel. DecAPI caches live status and viewer counts for up to five minutes and titles and categories for up to three minutes. If a check fails, the dashboard keeps its last successful results until a check succeeds. [DecAPI caching](https://documentation.decapi.dev/cached-endpoints/#twitch)

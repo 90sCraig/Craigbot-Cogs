@@ -2,10 +2,10 @@
   "name": "TwitchLive",
   "author": ["90sCraig"],
   "short": "Keep a live Twitch watchlist updated in one Discord message.",
-  "description": "Follow Twitch usernames per Discord server. A dashboard in the selected text channel updates with links, titles, categories, viewer counts, and start times for currently live streams.",
+  "description": "Follow Twitch usernames per Discord server with DecAPI. A dashboard in the selected text channel updates with links, titles, categories, viewer counts, and start times for currently live streams.",
   "tags": ["twitch", "streaming"],
   "requirements": ["aiohttp"],
   "min_bot_version": "3.5.0",
   "end_user_data_statement": "This cog stores Twitch account IDs and usernames supplied for each server's watchlist, as well as the Discord channel and message IDs for its dashboard. It does not store Discord user IDs or link Twitch accounts to Discord members.",
-  "install_msg": "Load `twitchlive`, configure Twitch credentials in Red's shared API settings, then run `[p]twitchlive channel #channel` and `[p]twitchlive add USERNAME`."
+  "install_msg": "Load `twitchlive`, then run `[p]twitchlive channel #channel` and `[p]twitchlive add USERNAME`. TwitchLive uses public DecAPI endpoints."
 }

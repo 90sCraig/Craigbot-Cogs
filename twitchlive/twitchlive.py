@@ -11,7 +11,7 @@ import discord
 from discord.ext import tasks
 from redbot.core import Config, commands
 
-from .twitch_api import TwitchAPI, TwitchAPIError, TwitchCredentialsError, TwitchStream
+from .twitch_api import DecAPI, DecAPIError, TwitchStream
 
 log = logging.getLogger("red.craigbot.twitchlive")
 POLL_MINUTES = 2
@@ -39,11 +39,15 @@ def _embed_text(value: str, limit: int) -> str:
 
 def _live_embed(
     streamers: dict[str, str],
-    live: dict[str, TwitchStream],
+    live: dict[str, TwitchStream | None],
     checked_at: datetime,
 ) -> discord.Embed:
-    streams = [live[user_id] for user_id in streamers.values() if user_id in live]
-    streams.sort(key=lambda stream: (-stream.viewer_count, stream.login))
+    streams = [
+        (login, stream)
+        for login, user_id in streamers.items()
+        if (stream := live.get(user_id)) is not None
+    ]
+    streams.sort(key=lambda entry: (-entry[1].viewer_count, entry[0]))
     embed = discord.Embed(title="Live on Twitch", color=TWITCH_PURPLE)
     if not streamers:
         embed.description = "This server's Twitch watchlist is empty."
@@ -58,9 +62,9 @@ def _live_embed(
     embed.description = f"**{len(streams)} of {len(streamers)}** watched streamers live"
     # Discord allows 6,000 characters total, including the field names.
     field_budget = min(500, (5900 - len(embed)) // len(streams))
-    for stream in streams:
-        name = _embed_text(stream.display_name or stream.login, 40)
-        link = f"[Watch on Twitch](https://www.twitch.tv/{quote(stream.login, safe='')})"
+    for login, stream in streams:
+        name = _embed_text(login, 40)
+        link = f"[Watch on Twitch](https://www.twitch.tv/{quote(login, safe='')})"
         timing = f"{stream.viewer_count:,} watching · Started {discord.utils.format_dt(stream.started_at, 'R')}"
         category = _embed_text(stream.game_name, 50) or "No category"
         title_budget = field_budget - len(name) - len(link) - len(timing) - len(category) - 5
@@ -94,8 +98,9 @@ class TwitchLive(commands.Cog):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=2026120501, force_registration=True)
         self.config.register_guild(streamers={}, dashboard={})
-        self._api = TwitchAPI(bot)
+        self._api = DecAPI()
         self._lock = asyncio.Lock()
+        self._next_dashboard = 0
 
     async def cog_load(self):
         self._scheduler.start()
@@ -118,10 +123,8 @@ class TwitchLive(commands.Cog):
         try:
             async with self._lock:
                 await self._poll()
-        except TwitchCredentialsError as exc:
-            log.debug("Twitch credentials unavailable: %s", exc)
-        except TwitchAPIError as exc:
-            log.warning("Twitch live check failed: %s", exc)
+        except DecAPIError as exc:
+            log.warning("DecAPI live check failed: %s", exc)
         except Exception:
             log.exception("TwitchLive polling failed")
 
@@ -131,7 +134,6 @@ class TwitchLive(commands.Cog):
 
     async def _poll(self):
         dashboards = []
-        user_ids = set()
         for guild_id, settings in (await self.config.all_guilds()).items():
             if not settings["dashboard"]:
                 continue
@@ -141,16 +143,29 @@ class TwitchLive(commands.Cog):
             channel = _dashboard_channel(guild, settings["dashboard"])
             if channel is not None:
                 dashboards.append((channel, settings))
-                user_ids.update(settings["streamers"].values())
+        if not dashboards:
+            return
 
-        live = await self._api.get_streams(sorted(user_ids)) if user_ids else {}
-        checked_at = discord.utils.utcnow()
-        for channel, settings in dashboards:
+        # Give each server a turn at the front when DecAPI limits a busy poll.
+        start = self._next_dashboard % len(dashboards)
+        self._next_dashboard = start + 1
+        checked = set()
+        live = {}
+        for channel, settings in dashboards[start:] + dashboards[:start]:
+            user_ids = set(settings["streamers"].values())
+            pending = user_ids.difference(checked)
+            if pending:
+                live.update(await self._api.get_streams(sorted(pending)))
+                checked.update(pending)
+            if not user_ids.issubset(live):
+                continue
             try:
-                embed = _live_embed(settings["streamers"], live, checked_at)
+                embed = _live_embed(settings["streamers"], live, discord.utils.utcnow())
                 await self._write_dashboard(channel, settings["dashboard"]["message_id"], embed)
             except (TwitchLiveError, discord.HTTPException) as exc:
                 log.warning("Couldn't update Twitch dashboard in channel %s: %s", channel.id, exc)
+        if missing := checked.difference(live):
+            log.warning("DecAPI could not check %s watched accounts; retaining affected dashboards", len(missing))
 
     async def _write_dashboard(
         self, channel: discord.TextChannel, message_id: int | None, embed: discord.Embed
@@ -178,7 +193,10 @@ class TwitchLive(commands.Cog):
         return message.id
 
     async def _current_embed(self, streamers: dict[str, str]) -> discord.Embed:
-        live = await self._api.get_streams(list(streamers.values())) if streamers else {}
+        user_ids = set(streamers.values())
+        live = await self._api.get_streams(sorted(user_ids)) if user_ids else {}
+        if not user_ids.issubset(live):
+            raise DecAPIError("DecAPI couldn't check every account on the watchlist. Try again shortly.")
         return _live_embed(streamers, live, discord.utils.utcnow())
 
     async def _refresh(self, guild: discord.Guild, settings: dict) -> None:
@@ -194,7 +212,7 @@ class TwitchLive(commands.Cog):
             return ""
         try:
             await self._refresh(guild, settings)
-        except (TwitchLiveError, TwitchAPIError) as exc:
+        except (TwitchLiveError, DecAPIError) as exc:
             return f" Dashboard update failed. {exc}"
         except discord.HTTPException:
             return " Discord couldn't update the dashboard. Try `twitchlive refresh` again later."
@@ -211,7 +229,7 @@ class TwitchLive(commands.Cog):
         try:
             async with self._lock:
                 embed = await self._current_embed(await self.config.guild(ctx.guild).streamers())
-        except TwitchAPIError as exc:
+        except DecAPIError as exc:
             await ctx.send(str(exc))
             return
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
@@ -242,21 +260,24 @@ class TwitchLive(commands.Cog):
                 streamers = settings["streamers"]
                 if login in streamers:
                     raise TwitchLiveError(f"`{login}` is already on the watchlist.")
-                if len(streamers) >= MAX_STREAMERS:
-                    raise TwitchLiveError(f"This server can watch up to {MAX_STREAMERS} Twitch accounts.")
-                users = await self._api.get_users([login])
-                user = users.get(login)
-                if user is None:
+                user_id = await self._api.get_user_id(login)
+                if user_id is None:
                     raise TwitchLiveError(f"I couldn't find the Twitch account `{login}`.")
-                if user.user_id in streamers.values():
-                    raise TwitchLiveError(f"The Twitch account `{login}` is already on the watchlist.")
-                streamers[login] = user.user_id
+                previous_login = next((name for name, saved_id in streamers.items() if saved_id == user_id), None)
+                if previous_login is not None:
+                    del streamers[previous_login]
+                    reply = f"Updated Twitch username `{previous_login}` to `{login}`."
+                else:
+                    if len(streamers) >= MAX_STREAMERS:
+                        raise TwitchLiveError(f"This server can watch up to {MAX_STREAMERS} Twitch accounts.")
+                    reply = f"Added `{login}` to the Twitch watchlist."
+                streamers[login] = user_id
                 await config.streamers.set(streamers)
                 note = await self._refresh_after_change(ctx.guild, settings)
-        except (TwitchLiveError, TwitchAPIError) as exc:
+        except (TwitchLiveError, DecAPIError) as exc:
             await ctx.send(str(exc))
             return
-        await ctx.send(f"Added `{login}` to the Twitch watchlist.{note}")
+        await ctx.send(f"{reply}{note}")
 
     @twitchlive.command(name="remove")
     @commands.admin_or_permissions(manage_guild=True)
@@ -303,7 +324,7 @@ class TwitchLive(commands.Cog):
                         pass
                     except discord.HTTPException:
                         old_link = old_message.jump_url
-        except (TwitchLiveError, TwitchAPIError) as exc:
+        except (TwitchLiveError, DecAPIError) as exc:
             await ctx.send(str(exc))
             return
         except discord.HTTPException:
@@ -323,7 +344,7 @@ class TwitchLive(commands.Cog):
             async with self._lock:
                 settings = await self.config.guild(ctx.guild).all()
                 await self._refresh(ctx.guild, settings)
-        except (TwitchLiveError, TwitchAPIError) as exc:
+        except (TwitchLiveError, DecAPIError) as exc:
             await ctx.send(str(exc))
             return
         except discord.HTTPException:
