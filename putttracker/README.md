@@ -110,6 +110,19 @@ Show your own recorded scores across all weeks, with your total and average.
 
 These require the admin role or the **Manage Server** permission.
 
+### `putt reconcile`
+
+Run this in the channel where scores were posted during an outage. It scans the last 48 hours by default. Pass a lookback in hours (1–720) to cover a different window. The bot needs **Read Message History** in that channel.
+
+```
+[p]putt reconcile
+[p]putt reconcile 72
+```
+
+The command files each new score in the week the message was originally posted, using the server's leaderboard timezone. It skips already recorded scores and posts one summary. A score that was manually removed can be imported again if its original post is still in the selected window.
+
+If the window contains more than 1,000 messages, the command asks for a shorter lookback before importing scores.
+
 ### `putt addscore`
 Add or correct a member's score for a day. Relative-to-par is computed automatically (`strokes - par`). An optional final number records restarts (defaults to 0). If the day already exists for that member it is updated; otherwise it is added.
 

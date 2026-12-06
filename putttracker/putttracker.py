@@ -45,6 +45,7 @@ RESTART_NOTE = "\\* = used a restart"
 
 MEDALS = ("🥇", "🥈", "🥉")
 PUTT_URL = "https://putt.day"
+RECONCILE_MESSAGE_LIMIT = 1000
 
 
 def _week_key(dt: datetime) -> str:
@@ -292,61 +293,69 @@ class PuttTracker(commands.Cog):
         except discord.HTTPException:
             pass
 
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
+    @staticmethod
+    def _parse_score(message: discord.Message):
+        """Extract the puzzle number, strokes, par and restarts from a score post."""
         if message.author.bot or message.guild is None:
-            return
-
+            return None
         match = SCORE_PATTERN.search(message.content)
         if not match:
-            return
+            return None
 
         day_num = int(match.group(1))
         strokes = int(match.group(2))
         par = int(match.group(3))
-        relative = strokes - par  # always exact; matches putt.day's term/number
-        rmatch = RESTART_PATTERN.search(message.content)
-        restarts = int(rmatch.group(1)) if rmatch else 0
+        restart_match = RESTART_PATTERN.search(message.content)
+        restarts = int(restart_match.group(1)) if restart_match else 0
+        return day_num, strokes, par, restarts
 
-        now = datetime.now(timezone.utc)
-        tz = _safe_tz(await self.config.guild(message.guild).timezone())
-        iso_week = _week_key(now.astimezone(tz))
+    @staticmethod
+    def _record_score(weeks, tz, message, score) -> bool:
+        """Record a parsed score under the post's week while holding the weeks lock."""
+        day_num, strokes, par, restarts = score
         uid = str(message.author.id)
         day_key = str(day_num)
+        if any(day_key in week.get(uid, {}).get("scores", {}) for week in weeks.values()):
+            return False
 
-        async with self.config.guild(message.guild).weeks() as weeks:
-            # One score per putt.day day per user — check every week, not just
-            # the current one, so an old day can't be re-submitted later.
-            duplicate = any(
-                day_key in wk.get(uid, {}).get("scores", {})
-                for wk in weeks.values()
-            )
-            if not duplicate:
-                week = weeks.setdefault(iso_week, {})
-                entry = week.setdefault(
-                    uid,
-                    {"scores": {}, "total_strokes": 0, "total_par": 0, "rounds": 0},
-                )
-                entry["scores"][day_key] = {
-                    "strokes": strokes,
-                    "par": par,
-                    "relative": relative,
-                    "restarts": restarts,
-                    "timestamp": now.isoformat(),
-                }
-                entry["total_strokes"] += strokes
-                entry["total_par"] += par
-                entry["rounds"] += 1
+        posted_at = message.created_at
+        week = weeks.setdefault(_week_key(posted_at.astimezone(tz)), {})
+        entry = week.setdefault(
+            uid, {"scores": {}, "total_strokes": 0, "total_par": 0, "rounds": 0}
+        )
+        entry["scores"][day_key] = {
+            "strokes": strokes,
+            "par": par,
+            "relative": strokes - par,
+            "restarts": restarts,
+            "timestamp": posted_at.isoformat(),
+        }
+        entry["total_strokes"] += strokes
+        entry["total_par"] += par
+        entry["rounds"] += 1
+        return True
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        score = self._parse_score(message)
+        if score is None:
+            return
+
+        guild_config = self.config.guild(message.guild)
+        async with guild_config.weeks() as weeks:
+            tz = _safe_tz(await guild_config.timezone())
+            added = self._record_score(weeks, tz, message, score)
 
         # React to confirm — ⛳ for a new score, 🔁 if it was already logged.
         try:
-            await message.add_reaction("🔁" if duplicate else "⛳")
+            await message.add_reaction("⛳" if added else "🔁")
         except discord.HTTPException:
             pass
 
         # Reply to a newly recorded score with that day's updated leaderboard.
-        if not duplicate and await self.config.guild(message.guild).auto_board():
-            day_rows = self._day_rows(message.guild, weeks, day_key)
+        if added and await guild_config.auto_board():
+            day_num = score[0]
+            day_rows = self._day_rows(message.guild, weeks, str(day_num))
             podium, table, any_restart = self._day_board_parts(day_rows)
             await self._reply_board(
                 message, f"⛳ Day #{day_num} Leaderboard", podium, table, any_restart
@@ -701,6 +710,62 @@ class PuttTracker(commands.Cog):
         await ctx.send("✅ All putt.day scores for this server have been reset.")
 
     # ── Admin: manual score corrections ───────────────────────────────
+
+    @putt.command(name="reconcile")
+    @commands.guild_only()
+    @commands.admin_or_permissions(manage_guild=True)
+    @commands.bot_has_permissions(read_message_history=True)
+    async def putt_reconcile(self, ctx: commands.Context, hours: int = 48):
+        """Import missed scores from this channel's history.
+
+        The lookback defaults to 48 hours. Pass 1 to 720 hours for a different window.
+        """
+        if not 1 <= hours <= 720:
+            await ctx.send("Choose a lookback between 1 and 720 hours.")
+            return
+
+        after = ctx.message.created_at - timedelta(hours=hours)
+        posts = []
+        scanned = 0
+        try:
+            async for message in ctx.channel.history(
+                limit=RECONCILE_MESSAGE_LIMIT + 1,
+                before=ctx.message,
+                after=after,
+                oldest_first=True,
+            ):
+                scanned += 1
+                score = self._parse_score(message)
+                if score is not None:
+                    posts.append((message, score))
+        except discord.Forbidden:
+            await ctx.send("I need Read Message History permission in this channel.")
+            return
+        except discord.HTTPException:
+            await ctx.send(
+                "Discord could not load the full history. No scores were imported. Try again."
+            )
+            return
+
+        if scanned > RECONCILE_MESSAGE_LIMIT:
+            await ctx.send(
+                f"This window contains more than {RECONCILE_MESSAGE_LIMIT:,} messages. "
+                "No scores were imported. Try a shorter lookback."
+            )
+            return
+
+        added = 0
+        if posts:
+            guild_config = self.config.guild(ctx.guild)
+            async with guild_config.weeks() as weeks:
+                tz = _safe_tz(await guild_config.timezone())
+                for message, score in posts:
+                    added += self._record_score(weeks, tz, message, score)
+
+        await ctx.send(
+            f"⛳ Checked **{scanned:,}** messages from the last **{hours}** hours. "
+            f"Imported **{added}** scores and skipped **{len(posts) - added}** duplicates."
+        )
 
     @putt.command(name="addscore", aliases=["setscore"])
     @commands.admin_or_permissions(manage_guild=True)
