@@ -14,11 +14,15 @@ The cog uses DecAPI's public Twitch endpoints. Installation only requires choosi
 
 Use your bot's prefix. The bot needs **View Channel**, **Send Messages**, and **Embed Links** in the selected text channel. Each Discord server can watch up to 25 Twitch accounts. The watchlist and dashboard settings are kept across restarts.
 
-For an existing installation, run `[p]cog update True twitchlive` to update and reload the cog. Your saved watchlist and dashboard carry over. The button appears at the next successful check, or you can run `[p]twitchlive refresh` to refresh the dashboard immediately.
+For an existing installation, run `[p]cog update True twitchlive` to update and reload the cog. Your saved watchlist and dashboard carry over. The buttons appear at the next successful check, or you can run `[p]twitchlive refresh` to refresh the dashboard immediately.
 
-## Add a streamer from the dashboard
+## Manage the watchlist from the dashboard
 
-Select **Add Streamer**, enter one Twitch username, and submit the form. Craigbot shows the result privately to you. Adding streamers requires **Manage Server** or Red admin access.
+Select **Add Streamer**, enter one Twitch username, and submit the form. Craigbot shows the result privately to you.
+
+Select **Manage Watchlist** to open a private panel with all saved usernames, including accounts that are offline. Select an account and press **Remove** to confirm. Craigbot refreshes the panel after removal.
+
+Both buttons require **Manage Server** or Red admin access.
 
 ## Commands
 

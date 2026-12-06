@@ -119,6 +119,102 @@ class AddStreamerModal(discord.ui.Modal, title="Add Twitch streamer"):
         await interaction.edit_original_response(content=reply)
 
 
+class WatchlistManageView(discord.ui.View):
+    def __init__(
+        self,
+        cog: "TwitchLive",
+        message_id: int,
+        manager_id: int,
+        streamers: dict[str, str],
+        *,
+        selected: str | None = None,
+    ):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.message_id = message_id
+        self.manager_id = manager_id
+        self.streamers = streamers
+        self.selected = selected
+        self._updates = asyncio.Lock()
+        self.choose.options = [
+            discord.SelectOption(label=login, value=login, default=login == selected)
+            for login in sorted(streamers)
+        ]
+        if selected is not None:
+            self.remove.label = f"Remove {selected}"
+            self.remove.disabled = False
+
+    @property
+    def heading(self) -> str:
+        return f"**Twitch watchlist ({len(self.streamers)}/{MAX_STREAMERS})**"
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.manager_id:
+            return True
+        await interaction.response.send_message(
+            "Open your own Manage Watchlist panel from the dashboard.", ephemeral=True
+        )
+        return False
+
+    async def _replace(
+        self,
+        interaction: discord.Interaction,
+        content: str,
+        view: "WatchlistManageView | None" = None,
+    ):
+        # Each replacement binds its Remove button to one selection.
+        self.stop()
+        await interaction.edit_original_response(content=content, view=view)
+
+    @discord.ui.select(placeholder="Select a streamer to remove", row=0)
+    async def choose(self, interaction: discord.Interaction, select: discord.ui.Select):
+        login = select.values[0]
+        await interaction.response.defer()
+        async with self._updates:
+            if self.is_finished():
+                return
+            try:
+                await self.cog._check_dashboard_access(interaction, self.message_id)
+            except TwitchLiveError as exc:
+                await self._replace(interaction, str(exc))
+                return
+            if login not in self.streamers:
+                await self._replace(interaction, "Open Manage Watchlist to see the current list.")
+                return
+            view = WatchlistManageView(
+                self.cog, self.message_id, self.manager_id, self.streamers, selected=login
+            )
+            await self._replace(interaction, view.heading, view)
+
+    @discord.ui.button(label="Remove", style=discord.ButtonStyle.danger, disabled=True, row=1)
+    async def remove(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        async with self._updates:
+            if self.is_finished() or self.selected is None:
+                return
+            try:
+                async with self.cog._lock:
+                    await self.cog._check_dashboard_access(interaction, self.message_id)
+                    reply, streamers = await self.cog._remove_from_watchlist(
+                        interaction.guild, self.selected, expected_user_id=self.streamers[self.selected]
+                    )
+            except TwitchLiveError as exc:
+                await self._replace(interaction, str(exc))
+                return
+            except Exception:
+                log.exception("TwitchLive dashboard removal failed")
+                await self._replace(
+                    interaction, "I couldn't complete the request. Open Manage Watchlist to check the list."
+                )
+                return
+
+            if streamers:
+                view = WatchlistManageView(self.cog, self.message_id, self.manager_id, streamers)
+                await self._replace(interaction, f"{view.heading}\n{reply}", view)
+            else:
+                await self._replace(interaction, f"{reply}\nThe Twitch watchlist is empty.")
+
+
 class TwitchDashboardView(discord.ui.View):
     def __init__(self, cog: "TwitchLive"):
         super().__init__(timeout=None)
@@ -138,6 +234,29 @@ class TwitchDashboardView(discord.ui.View):
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
         await interaction.response.send_modal(AddStreamerModal(self.cog, interaction.message.id))
+
+    @discord.ui.button(
+        label="Manage Watchlist",
+        style=discord.ButtonStyle.secondary,
+        custom_id="craigbot:twitchlive:manage",
+    )
+    async def manage_watchlist(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            if interaction.message is None:
+                raise TwitchLiveError("Open the current Twitch dashboard to manage the watchlist.")
+            await self.cog._check_dashboard_access(interaction, interaction.message.id)
+        except TwitchLiveError as exc:
+            await interaction.edit_original_response(content=str(exc))
+            return
+        streamers = await self.cog.config.guild(interaction.guild).streamers()
+        if not streamers:
+            await interaction.edit_original_response(
+                content="The Twitch watchlist is empty. Use **Add Streamer** to add an account."
+            )
+            return
+        view = WatchlistManageView(self.cog, interaction.message.id, interaction.user.id, streamers)
+        await interaction.edit_original_response(content=view.heading, view=view)
 
 
 class TwitchLive(commands.Cog):
@@ -175,7 +294,7 @@ class TwitchLive(commands.Cog):
 
     async def _check_dashboard_access(self, interaction: discord.Interaction, message_id: int):
         if self._dashboard_view.is_finished():
-            raise TwitchLiveError("TwitchLive has reloaded. Reopen the form from the dashboard.")
+            raise TwitchLiveError("TwitchLive has reloaded. Reopen the controls from the dashboard.")
         guild = interaction.guild
         member = interaction.user
         if guild is None or not isinstance(member, discord.Member):
@@ -190,12 +309,12 @@ class TwitchLive(commands.Cog):
             or await self.bot.is_admin(member)
         )
         if not can_manage:
-            raise TwitchLiveError("You need Manage Server or Red admin access to add streamers.")
+            raise TwitchLiveError("You need Manage Server or Red admin access to change the watchlist.")
         if not await self.bot.allowed_by_whitelist_blacklist(member):
             raise TwitchLiveError("You don't have access to manage the watchlist here.")
         dashboard = await self.config.guild(guild).dashboard()
         if dashboard.get("message_id") != message_id or dashboard.get("channel_id") != interaction.channel_id:
-            raise TwitchLiveError("Open the current Twitch dashboard to add a streamer.")
+            raise TwitchLiveError("Open the current Twitch dashboard to manage the watchlist.")
 
     @tasks.loop(minutes=POLL_MINUTES)
     async def _scheduler(self):
@@ -327,6 +446,22 @@ class TwitchLive(commands.Cog):
         note = await self._refresh_after_change(guild, settings)
         return f"{reply}{note}"
 
+    async def _remove_from_watchlist(
+        self, guild: discord.Guild, login: str, *, expected_user_id: str | None = None
+    ) -> tuple[str, dict[str, str]]:
+        """Remove an account with the cog lock held."""
+        config = self.config.guild(guild)
+        settings = await config.all()
+        streamers = settings["streamers"]
+        if expected_user_id is not None and streamers.get(login) != expected_user_id:
+            raise TwitchLiveError("That watchlist entry changed. Reopen Manage Watchlist and select it again.")
+        if login not in streamers:
+            raise TwitchLiveError(f"No watchlist entry for `{login}`.")
+        del streamers[login]
+        await config.streamers.set(streamers)
+        note = await self._refresh_after_change(guild, settings)
+        return f"Removed `{login}` from the Twitch watchlist.{note}", streamers
+
     @commands.group(invoke_without_command=True)
     @commands.guild_only()
     @commands.cooldown(1, 15, commands.BucketType.guild)
@@ -373,17 +508,11 @@ class TwitchLive(commands.Cog):
             await ctx.send("Enter a Twitch username from the watchlist.")
             return
 
-        async with self._lock:
-            config = self.config.guild(ctx.guild)
-            settings = await config.all()
-            streamers = settings["streamers"]
-            if login not in streamers:
-                reply = f"No watchlist entry for `{login}`. See `{ctx.clean_prefix}twitchlive list`."
-            else:
-                del streamers[login]
-                await config.streamers.set(streamers)
-                note = await self._refresh_after_change(ctx.guild, settings)
-                reply = f"Removed `{login}` from the Twitch watchlist.{note}"
+        try:
+            async with self._lock:
+                reply, _ = await self._remove_from_watchlist(ctx.guild, login)
+        except TwitchLiveError as exc:
+            reply = f"{exc} See `{ctx.clean_prefix}twitchlive list`."
         await ctx.send(reply)
 
     @twitchlive.command(name="channel")
