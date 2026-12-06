@@ -91,6 +91,49 @@ def _check_dashboard_permissions(channel: discord.TextChannel) -> None:
         raise TwitchLiveError("I need View Channel, Send Messages, and Embed Links in that channel.")
 
 
+class AddStreamerModal(discord.ui.Modal, title="Add Twitch streamer"):
+    username = discord.ui.TextInput(label="Twitch username", max_length=26)
+
+    def __init__(self, cog: "TwitchLive", message_id: int):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.message_id = message_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            async with self.cog._lock:
+                await self.cog._check_dashboard_access(interaction, self.message_id)
+                reply = await self.cog._add_to_watchlist(interaction.guild, self.username.value)
+        except (TwitchLiveError, DecAPIError) as exc:
+            reply = str(exc)
+        except Exception:
+            log.exception("TwitchLive dashboard add failed")
+            reply = "I couldn't complete the request. Check the watchlist before trying again."
+        await interaction.edit_original_response(content=reply)
+
+
+class TwitchDashboardView(discord.ui.View):
+    def __init__(self, cog: "TwitchLive"):
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(
+        label="Add Streamer",
+        style=discord.ButtonStyle.secondary,
+        custom_id="craigbot:twitchlive:add",
+    )
+    async def add_streamer(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            if interaction.message is None:
+                raise TwitchLiveError("Open the current Twitch dashboard to add a streamer.")
+            await self.cog._check_dashboard_access(interaction, interaction.message.id)
+        except TwitchLiveError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        await interaction.response.send_modal(AddStreamerModal(self.cog, interaction.message.id))
+
+
 class TwitchLive(commands.Cog):
     """Keep a Discord channel updated with live Twitch streams."""
 
@@ -101,11 +144,17 @@ class TwitchLive(commands.Cog):
         self._api = DecAPI()
         self._lock = asyncio.Lock()
         self._next_dashboard = 0
+        self._dashboard_view = TwitchDashboardView(self)
+        self._dashboard_components = TwitchDashboardView(self)
+        # Serialize these buttons without registering a second handler on each message.
+        self._dashboard_components.stop()
 
     async def cog_load(self):
+        self.bot.add_view(self._dashboard_view)
         self._scheduler.start()
 
     async def cog_unload(self):
+        self._dashboard_view.stop()
         # Let a dashboard write finish before stopping the loop and closing Twitch access.
         async with self._lock:
             task = self._scheduler.get_task()
@@ -117,6 +166,30 @@ class TwitchLive(commands.Cog):
 
     async def red_delete_data_for_user(self, *, requester, user_id: int):
         """No Discord user data is stored."""
+
+    async def _check_dashboard_access(self, interaction: discord.Interaction, message_id: int):
+        if self._dashboard_view.is_finished():
+            raise TwitchLiveError("TwitchLive has reloaded. Reopen the form from the dashboard.")
+        guild = interaction.guild
+        member = interaction.user
+        if guild is None or not isinstance(member, discord.Member):
+            raise TwitchLiveError("Open the Twitch dashboard in your server.")
+        if await self.bot.cog_disabled_in_guild(self, guild):
+            raise TwitchLiveError("TwitchLive is disabled in this server.")
+        permissions = interaction.permissions
+        can_manage = (
+            permissions.manage_guild
+            or permissions.administrator
+            or await self.bot.is_owner(member)
+            or await self.bot.is_admin(member)
+        )
+        if not can_manage:
+            raise TwitchLiveError("You need Manage Server or Red admin access to add streamers.")
+        if not await self.bot.allowed_by_whitelist_blacklist(member):
+            raise TwitchLiveError("You don't have access to manage the watchlist here.")
+        dashboard = await self.config.guild(guild).dashboard()
+        if dashboard.get("message_id") != message_id or dashboard.get("channel_id") != interaction.channel_id:
+            raise TwitchLiveError("Open the current Twitch dashboard to add a streamer.")
 
     @tasks.loop(minutes=POLL_MINUTES)
     async def _scheduler(self):
@@ -175,13 +248,17 @@ class TwitchLive(commands.Cog):
         if message_id is not None:
             message = channel.get_partial_message(message_id)
             try:
-                await message.edit(embed=embed, allowed_mentions=allowed_mentions)
+                await message.edit(
+                    embed=embed, view=self._dashboard_components, allowed_mentions=allowed_mentions
+                )
                 return message_id
             except discord.NotFound as exc:
                 if exc.code != UNKNOWN_MESSAGE:
                     raise
 
-        message = await channel.send(embed=embed, allowed_mentions=allowed_mentions, silent=True)
+        message = await channel.send(
+            embed=embed, view=self._dashboard_components, allowed_mentions=allowed_mentions, silent=True
+        )
         try:
             await self.config.guild(channel.guild).dashboard.set(
                 {"channel_id": channel.id, "message_id": message.id}
@@ -218,6 +295,32 @@ class TwitchLive(commands.Cog):
             return " Discord couldn't update the dashboard. Try `twitchlive refresh` again later."
         return ""
 
+    async def _add_to_watchlist(self, guild: discord.Guild, username: str) -> str:
+        """Add or rename an account with the cog lock held."""
+        login = _username(username)
+        if login is None:
+            raise TwitchLiveError("Enter a Twitch username, such as `twitchdev`.")
+        config = self.config.guild(guild)
+        settings = await config.all()
+        streamers = settings["streamers"]
+        if login in streamers:
+            raise TwitchLiveError(f"`{login}` is already on the watchlist.")
+        user_id = await self._api.get_user_id(login)
+        if user_id is None:
+            raise TwitchLiveError(f"I couldn't find the Twitch account `{login}`.")
+        previous_login = next((name for name, saved_id in streamers.items() if saved_id == user_id), None)
+        if previous_login is not None:
+            del streamers[previous_login]
+            reply = f"Updated Twitch username `{previous_login}` to `{login}`."
+        else:
+            if len(streamers) >= MAX_STREAMERS:
+                raise TwitchLiveError(f"This server can watch up to {MAX_STREAMERS} Twitch accounts.")
+            reply = f"Added `{login}` to the Twitch watchlist."
+        streamers[login] = user_id
+        await config.streamers.set(streamers)
+        note = await self._refresh_after_change(guild, settings)
+        return f"{reply}{note}"
+
     @commands.group(invoke_without_command=True)
     @commands.guild_only()
     @commands.cooldown(1, 15, commands.BucketType.guild)
@@ -248,36 +351,12 @@ class TwitchLive(commands.Cog):
     @commands.admin_or_permissions(manage_guild=True)
     async def add_streamer(self, ctx: commands.Context, username: str):
         """Add a Twitch username to the watchlist."""
-        login = _username(username)
-        if login is None:
-            await ctx.send("Enter a Twitch username, such as `twitchdev`.")
-            return
-
         try:
             async with self._lock:
-                config = self.config.guild(ctx.guild)
-                settings = await config.all()
-                streamers = settings["streamers"]
-                if login in streamers:
-                    raise TwitchLiveError(f"`{login}` is already on the watchlist.")
-                user_id = await self._api.get_user_id(login)
-                if user_id is None:
-                    raise TwitchLiveError(f"I couldn't find the Twitch account `{login}`.")
-                previous_login = next((name for name, saved_id in streamers.items() if saved_id == user_id), None)
-                if previous_login is not None:
-                    del streamers[previous_login]
-                    reply = f"Updated Twitch username `{previous_login}` to `{login}`."
-                else:
-                    if len(streamers) >= MAX_STREAMERS:
-                        raise TwitchLiveError(f"This server can watch up to {MAX_STREAMERS} Twitch accounts.")
-                    reply = f"Added `{login}` to the Twitch watchlist."
-                streamers[login] = user_id
-                await config.streamers.set(streamers)
-                note = await self._refresh_after_change(ctx.guild, settings)
+                reply = await self._add_to_watchlist(ctx.guild, username)
         except (TwitchLiveError, DecAPIError) as exc:
-            await ctx.send(str(exc))
-            return
-        await ctx.send(f"{reply}{note}")
+            reply = str(exc)
+        await ctx.send(reply)
 
     @twitchlive.command(name="remove")
     @commands.admin_or_permissions(manage_guild=True)

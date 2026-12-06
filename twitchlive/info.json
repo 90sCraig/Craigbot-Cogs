@@ -7,5 +7,5 @@
   "requirements": ["aiohttp"],
   "min_bot_version": "3.5.0",
   "end_user_data_statement": "This cog stores Twitch account IDs and usernames supplied for each server's watchlist, as well as the Discord channel and message IDs for its dashboard. It does not store Discord user IDs or link Twitch accounts to Discord members.",
-  "install_msg": "Load `twitchlive`, then run `[p]twitchlive channel #channel` and `[p]twitchlive add USERNAME`. TwitchLive uses public DecAPI endpoints."
+  "install_msg": "Load `twitchlive`, run `[p]twitchlive channel #channel`, then click Add Streamer on the dashboard."
 }
