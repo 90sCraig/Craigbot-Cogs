@@ -65,8 +65,7 @@ def _live_embed(
     # Budget for Discord's total embed limit, including multi-unit emoji.
     field_budget = min(500, (5900 - len(embed)) // len(streams))
     for login, stream in streams:
-        name = discord.utils.escape_markdown(login)
-        link = f"**[{name}](https://www.twitch.tv/{quote(login, safe='')})**"
+        link = f"**[{login}](https://www.twitch.tv/{quote(login, safe='')})**"
         viewers = "viewer" if stream.viewer_count == 1 else "viewers"
         started = discord.utils.format_dt(stream.started_at, "R")
         timing = f"{stream.viewer_count:,} {viewers} · Started {started}"
